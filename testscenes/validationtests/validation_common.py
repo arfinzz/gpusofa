@@ -496,6 +496,7 @@ def add_tissue(parent, mesh, mat, fixed=(), partial=(), name="Tissue", label="ti
                          forces=[list(f) for f in loads[1]])
     gpu = dict(mat["gpu"])
     gpu["factorization"] = FACTORIZATION
+    gpu["cudaGraphs"] = os.environ.get("SOFA_TISSUE_CUDA_GRAPHS", "1") == "1"   # 0: issue the launches one by one
     if os.environ.get("SOFA_VALIDATION_BAND_PANEL"):
         gpu["bandPanel"] = int(os.environ["SOFA_VALIDATION_BAND_PANEL"])
     if gpu.get("hyperelasticMaterial") == "Ogden":

@@ -265,6 +265,7 @@ def _add_gpu_tissue_body(parent, mesh):
     tissue.addObject("GpuTissueSolver", name="odeSolver",
                      **pc.gpu_tissue_material(ogden_eigenvectors=OGDEN_EIGENVECTORS, ogden_tangent=OGDEN_TANGENT),
                      factorization=FACTORIZATION,
+                     cudaGraphs=os.environ.get("SOFA_TISSUE_CUDA_GRAPHS", "1") == "1",
                      massDensity=pc.DENSITY, restPositions=mesh.positions, monitorVertex=mesh.top_center_index,
                      measureTimes=MEASURE_TIMES, compareWithCpu=COMPARE_TISSUE, compareEvery=COMPARE_EVERY,
                      compareFile=os.path.join(pc.default_log_dir(current_dir), LABEL + "_tissue_compare.csv"))
@@ -340,10 +341,11 @@ def _build_constraint_scene(root, mesh, probe_mesh, gpu_tissue):
         verifyEvery=int(os.environ.get("SOFA_CONTACT_VERIFY_EVERY", "0")),
         verifyFile=os.path.join(pc.default_log_dir(current_dir), LABEL + "_contact_verify.csv"),
         **body1)
-    root.addObject(ConstraintStatsLogger(
+    # Not added to the scene: createScene runs it in the scene's one controller group.
+    stats = ConstraintStatsLogger(
         name="constraintStats", root=root, solver=solver, tissue_solver=tissue.odeSolver if gpu_tissue else None,
-        path=os.path.join(pc.default_log_dir(current_dir), LABEL + "_constraints.csv")))
-    return tissue, probe, target
+        path=os.path.join(pc.default_log_dir(current_dir), LABEL + "_constraints.csv"))
+    return tissue, probe, target, [stats]
 
 
 def _build_penalty_scene(root, mesh, probe_mesh):
@@ -371,7 +373,7 @@ def _build_penalty_scene(root, mesh, probe_mesh):
     target = root.addChild("Target")
     target.addObject("MechanicalObject", name="dofs", template="Rigid3d",
                      position=pc.rigid_pose(pc.START_HEIGHT))
-    return tissue, probe, target
+    return tissue, probe, target, []
 
 
 def createScene(root):
@@ -417,25 +419,26 @@ def createScene(root):
     probe_mesh = pc.ProbeMesh()
     gpu_tissue = choice["tissue"] == "GPU"
     if CONTACT_MODE == "constraint":
-        tissue, probe, target = _build_constraint_scene(root, mesh, probe_mesh, gpu_tissue)
+        tissue, probe, target, loggers = _build_constraint_scene(root, mesh, probe_mesh, gpu_tissue)
         who = "the GPU" if RESPONSE == "gpu" else "SOFA's CPU pipeline, on the GPU's contacts"
         contact_note = (f"constraint contact with friction computed by {who} (GpuContactConstraintSolver "
                         f"response={RESPONSE}, mu={pc.FRICTION}, tolerance={CONSTRAINT_TOLERANCE})")
     else:
-        tissue, probe, target = _build_penalty_scene(root, mesh, probe_mesh)
+        tissue, probe, target, loggers = _build_penalty_scene(root, mesh, probe_mesh)
         contact_note = "side-aware penalty contact on the GPU, no friction"
     tissue_note = (f"tissue on the GPU (GpuTissueSolver, {pc.material_note()})" if gpu_tissue
                    else f"tissue on the CPU ({pc.material_note()}, MeshMatrixMass, EulerImplicit + SparseLDL)")
 
-    # ---- drive + measure ------------------------------------------------------
-    root.addObject(pc.ProbeDriver(name="driver", root=root, target=target.dofs))
-    root.addObject(pc.PokeLogger(
+    # ---- drive + measure: one Python controller (pc.ControllerGroup) ------------
+    driver = pc.ProbeDriver(name="driver", root=root, target=target.dofs)
+    logger = pc.PokeLogger(
         name="logger", root=root, probe=probe.dofs, target=target.dofs, tissue=tissue.dofs,
         tissue_monitor=tissue.odeSolver if gpu_tissue else None,
         top_center_index=mesh.top_center_index, tetrahedra=mesh.tetrahedra,
         rest_positions=mesh.positions, label=LABEL,
         log_dir=pc.default_log_dir(current_dir),
-        notes=f"GPU where available ({placement}): {tissue_note}; {contact_note}"))
+        notes=f"GPU where available ({placement}): {tissue_note}; {contact_note}")
+    root.addObject(pc.ControllerGroup(name="controllers", controllers=loggers + [driver, logger]))
     print(f"TissuePokeGPU placement: {placement}, contact={CONTACT_MODE}", flush=True)
     print(f"TissuePokeGPU: {len(mesh.positions)} nodes, {len(mesh.tetrahedra)} tetrahedra, "
           f"{len(mesh.surface_triangles)} surface triangles, probe {len(probe_mesh.triangles)} triangles, "

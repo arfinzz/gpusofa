@@ -380,6 +380,29 @@ def add_camera(root):
 # ---------------------------------------------------------------------------
 # Controllers
 # ---------------------------------------------------------------------------
+class ControllerGroup(Sofa.Core.Controller):
+    """Runs several controllers as one. SofaPython3 hands every event (5 per step) to
+    every Python controller in the scene, at about 0.14 ms each even when it does
+    nothing: 3 controllers cost about 2.4 ms per step, one about 0.8. The members are
+    built as usual but not added to the scene; this group forwards the two events they
+    use, in the order given."""
+
+    def __init__(self, *args, **kwargs):
+        Sofa.Core.Controller.__init__(self, *args, **kwargs)
+        members = kwargs["controllers"]
+        self.begin = [c.onAnimateBeginEvent for c in members if hasattr(c, "onAnimateBeginEvent")]
+        self.end = [c.onAnimateEndEvent for c in members if hasattr(c, "onAnimateEndEvent")]
+        self.members = members   # keeps them alive
+
+    def onAnimateBeginEvent(self, event):
+        for handler in self.begin:
+            handler(event)
+
+    def onAnimateEndEvent(self, event):
+        for handler in self.end:
+            handler(event)
+
+
 class ProbeDriver(Sofa.Core.Controller):
     """Moves the coupling target along the scripted path, one step ahead."""
 

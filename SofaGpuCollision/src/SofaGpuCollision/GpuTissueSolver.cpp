@@ -213,6 +213,10 @@ GpuTissueSolver::GpuTissueSolver()
     , d_rayleighMass(initData(&d_rayleighMass, 0.0_sreal, "rayleighMass", "Rayleigh damping, mass part (EulerImplicitSolver)."))
     , d_refinementSteps(initData(&d_refinementSteps, 1, "refinementSteps",
         "Iterative refinement steps (in double) after the single-precision solve."))
+    , d_cudaGraphs(initData(&d_cudaGraphs, true, "cudaGraphs",
+        "With the band factorisation: replay each step's launches as two CUDA graphs (material to "
+        "factorisation, solve to update) instead of issuing them one by one; recorded again when what they "
+        "read changes. Not while measureTimes times each stage."))
     , d_factorization(initData(&d_factorization, std::string("auto"), "factorization",
         "How A is factorised each step. band: the vertices renumbered by reverse Cuthill-McKee so A is a band "
         "matrix, then a blocked Cholesky inside the band (work about n b^2 instead of n^3/3). dense: cuSOLVER's "
@@ -842,6 +846,7 @@ void GpuTissueSolver::solve(const sofa::core::ExecParams* params, SReal dt, sofa
     config.rayleighMass = d_rayleighMass.getValue();
     config.rayleighStiffness = d_rayleighStiffness.getValue();
     config.refinementSteps = std::max(0, d_refinementSteps.getValue());
+    config.useGraphs = d_cudaGraphs.getValue();
     backend::TissueTimings timings;
     const bool timing = d_measureTimes.getValue() || m_compareStream.is_open();
     const bool ok = backend::tissueFreeMotion(m_workspace, x, v, xf, vf, config, timing ? &timings : nullptr, diagnostic);

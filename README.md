@@ -74,7 +74,8 @@ been measured here.
 | No per-frame copies in collision | ✅ | Mesh positions are read in place on the GPU and contacts stay on the GPU. The collision code copies 0 bytes each way per frame. |
 | Whole-scene speed (collision only) | ✅ | 1,450 frames per second on the 14,368-triangle scene, 81 on the 200,018-triangle scene (way 6). |
 | GPU contact forces (penalty) | ✅ Works | Penalty contact that knows inside from outside, so a point that crosses a surface is pushed back out. It passes all 6 of its self-checks, Gates 1 to 2d ([section 15](#15-correctness-checks)), and in the tissue-poke test it matches SOFA's CPU constraint contact to within about 6%. |
-| GPU constraint contact with friction | ✅ Works | `GpuContactConstraintSolver`: no overlap, Coulomb friction, exact compliance, the whole constraint step on the GPU ([7.8](#78-gpu-constraint-contact-no-overlap-with-friction)). On identical contacts it matches SOFA's CPU pipeline at every stage, with the same number of solver sweeps in every step. On the poke's biggest problems (about 1,700 rows) SOFA's CPU pipeline takes about 10 s per step; the GPU, with the tissue on the GPU, 16 ms on average and under 30 ms at most. |
+| GPU constraint contact with friction | ✅ Works | `GpuContactConstraintSolver`: no overlap, Coulomb friction, exact compliance, the whole constraint step on the GPU ([7.8](#78-gpu-constraint-contact-no-overlap-with-friction)). On identical contacts it matches SOFA's CPU pipeline at every stage, with the same number of solver sweeps in every step. On the poke's biggest problems (about 1,700 rows) SOFA's CPU pipeline takes about 10 s per step; the GPU, with the tissue on the GPU, 16 ms on average and under 30 ms at most. Since 2026-11-12 its Gauss-Seidel starts from the previous step's answer and runs on the whole GPU: 8 to 17 times faster from 300 rows up ([14.9](#149-contact-solver-ab-warm-start-tiled-kernel-one-sided-contacts)). |
+| Contact stress tests | ✅ Works | A clamped diaphragm sheet (3,844 nodes) and a cuboid (4,851 nodes) pressed by a 16 mm ball tool: 650 to 700 contacts (about 2,000 rows), every clock of the step recorded ([10.5](#105-contact-stress-tests-hard-poke), [14.8](#148-hard-poke-hundreds-of-contacts)). |
 | Tissue-poke test (realistic) | ✅ Works | A probe pokes a liver-like block 8 mm deep, holds 1 s and pulls out. The CPU scene and the GPU scene run the whole poke, and their forces agree within 0.3%. See [10.3](#103-surgical-simulation-tests-tissue-poke) and [14.4](#144-tissue-poke). |
 | Watching in SOFA's window | ✅ Works | Both poke scenes run in `runSofa`'s window under WSLg, drawn on the GTX 1650 Ti through D3D12; the GPU poke at about 24 steps per second ([10.3](#103-surgical-simulation-tests-tissue-poke)). The scenes place the camera themselves: the one runSofa 25.12 makes stays inside the tissue ([16](#16-known-problems-and-limits)). |
 | Old physics scene | ✅ Works | In `gpu_resident_fem_contact.py` the blade is now a rigid body: it lands on the tissue and rests there, and its energy doesn't grow (Gate 3). |
@@ -1141,6 +1142,7 @@ How it works and how to set up a scene: [7.9](#79-the-gpu-tissue).
 | `massDensity` | 1 | Density (kg/m³), for `MeshMatrixMass`'s consistent mass. |
 | `rayleighStiffness`, `rayleighMass` | 0, 0 | Rayleigh damping, as in `EulerImplicitSolver`. |
 | `refinementSteps` | 1 | Refinement steps in double precision after the single-precision solve. |
+| `cudaGraphs` | true | With the band factorisation: replay each step's launches as two CUDA graphs, material to factorisation and solve to update (the check that the factorisation held stays between them), instead of issuing several hundred launches one by one. Recorded again when what they read changes (the state's buffers, the time step, the element arrays after a cut). Off while `measureTimes` times each stage. The scenes read `SOFA_TISSUE_CUDA_GRAPHS` (default 1). |
 | `factorization` | `auto` | The system matrix's factorisation ([7.9](#79-the-gpu-tissue)): `band` (band Cholesky after a reverse Cuthill-McKee renumbering), `dense` (dense Cholesky), or `auto` (band when the half-bandwidth is under a third of the DOFs). |
 | `bandPanel` | 128 | Band factorisation: the block width is the bandwidth rounded up to a multiple of this. |
 | `restPositions` | the state's | Rest positions in double precision (a `CudaVec3f` state stores single precision). |
@@ -1926,6 +1928,10 @@ clocks and replays each kernel, so its absolute times read high.
 ## 14. Current results
 
 All numbers are from the GTX 1650 Ti laptop, with the build settings in [6.3](#63-build).
+Sections 14.1 to 14.8 were measured before 2026-11-12, with the contact solver's old
+Gauss-Seidel (one GPU block, every solve from zero); 14.9 compares it with today's default
+(warm start, whole GPU), which leaves the physics the same within the solver's tolerance
+and makes the Gauss-Seidel 8 to 17 times faster from 300 rows up.
 
 ### 14.1 GPU time per frame for each mode
 
@@ -2526,6 +2532,51 @@ grouped by rows (CUDA events; the time per step, sweeps in brackets):
 **Since 2026-11-12, WT is the default** (`warmStart=true`, `solverKernel=tiled`). The
 section 14.4 to 14.8 results were measured with the old method.
 
+
+### 14.10 Cheap speed wins: compliance, CUDA graphs, one Python controller
+
+Three changes on 2026-11-27, each measured against the build before them (commit
+`e9c4770`) in the same session, the runs alternating and each started on a GPU cooled
+below 65 °C.
+
+**1. The compliance starts at the first touched block.** W's tissue part G = Yᵀ Y needs
+Y = L⁻¹ E, where E picks the touched DOFs. E is zero above the first touched DOF in every
+column, and so is Y (forward substitution keeps leading zeros), so the selector, the
+forward solve and the product now start at that DOF's band block. Checked on the same
+steps both ways (535 contact steps): W within 6.2e-7 (poke) and 3.0e-6 (hard pokes) of the
+full computation, float rounding (the library's sums run in another order), below the
+GPU's 8.9e-6 difference from SOFA.
+
+| | First touched block | Compliance block, full → trimmed | W stage (CUDA events) |
+|---|---:|---:|---:|
+| Tissue poke (1,800 nodes) | 5 to 7 of 15 | 3.31 → 2.09 ms | 4.05 → 3.53 ms |
+| Diaphragm (3,844 nodes) | 8 to 14 of 31 | 12.2 → 7.1 ms | 16.2 → 12.7 ms |
+| Cuboid (4,851 nodes) | 4 to 10 of 19 | 11.8 → 7.6 ms | 16.1 → 12.5 ms |
+
+**2. The tissue step as CUDA graphs.** The step's several hundred launches (material,
+assembly, band Cholesky block by block, solve, refinement) are recorded once and replayed:
+one graph up to the factorisation, the read-back of whether it held, one graph from the
+solve on. A standalone test first showed cuSOLVER's Cholesky and the cuBLAS calls replay
+bit for bit. In the scenes, graph and direct runs are bit-identical from the first step
+to past the first contact (225 steps at 3 mm, 214 at 2 mm), after which they differ as two
+direct runs do (0.0005% of the peak force); the cutting test, which rebuilds the element
+arrays and so records the graphs again, still matches SOFA (1.3e-4). Frame times (plain
+runs, two of each):
+
+| | Without contact | In contact |
+|---|---:|---:|
+| Tissue poke, 3 mm (726 nodes) | 22.6 → **12.6 ms** | 33.2 → **21.7 ms** |
+| Tissue poke, 2 mm (1,800 nodes) | 28.9 → **20.6 ms** | 40.4 → **36.9 ms** |
+| Cuboid (4,851 nodes) | 58.7 → **51.7 ms** | 93.5 → **85.5 ms** |
+
+It helps most where the step is short: there the CPU issuing launches (16 to 19 µs each
+under WSL) was what the GPU waited for.
+
+**3. One Python controller in the poke scenes.** The probe driver and the two loggers run
+inside one `poke_common.ControllerGroup`, so SofaPython3 dispatches each event once instead
+of three times (about 1.6 ms per step by the 0.8 ms per controller measured in 14.7; the
+frame-time runs agree but their run-to-run spread is larger than that).
+
 ---
 
 ## 15. Correctness checks
@@ -2631,11 +2682,14 @@ wrong torque ([9.11](#911-gpurigidmapping)).
   - with a CPU tissue, the tissue matrix is copied up and factorised **dense** on the GPU
     every contact step (about 40 ms), on top of SOFA's own factorisation in the free motion.
     With the GPU tissue the free motion's factor is reused;
-  - the Gauss-Seidel runs in one GPU block, so it works through the contacts one at a time
-    (about 2.7 µs per contact update). Up to about 4,000 rows the multipliers sit in shared
-    memory; bigger problems keep them in global memory (checked at 4,800 rows). Below a few
-    hundred rows, SOFA's CPU Gauss-Seidel on its own is faster (C1: 60 rows in 0.2 ms on
-    the CPU against 2 to 5 ms on the GPU), though the whole GPU pipeline still wins;
+  - the Gauss-Seidel is sequential by nature: even on the whole GPU (the default tiled
+    kernel) one warp solves the contacts one at a time, and every sweep still reads all of
+    W once (16 MB at 2,000 rows). The warm start keeps the sweeps at 3 to 10. Below about
+    50 contacts the warm start's own work (about 0.4 ms) is more than it saves, and SOFA's
+    CPU Gauss-Seidel alone is faster still (C1: 60 rows in 0.2 ms), though the whole GPU
+    pipeline wins. The one-block kernel (`solverKernel="oneBlock"`, and always with
+    `exactArithmetic`) keeps the multipliers in shared memory up to about 4,000 rows and in
+    global memory above (checked at 4,800 rows);
   - single precision by default (differences from SOFA's double precision around 1e-5);
   - only the `POS_AND_VEL` constraint order (FreeMotionAnimationLoop's default);
   - only fixed and partially fixed DOFs are removed from the rows; another projective
@@ -2664,16 +2718,23 @@ wrong torque ([9.11](#911-gpurigidmapping)).
     0.75 mm, at 2 to 30% of the GPU's peak arithmetic;
   - the step goes back and forth between the CPU and the GPU: at 2 mm, about 420 kernel
     launches per step before contact and 590 in contact (16 to 19 µs of CPU time each under
-    WSL), 11 to 17 waits for small read-backs, and the GPU idle while SOFA and Python run;
+    WSL), 11 to 17 waits for small read-backs, and the GPU idle while SOFA and Python run.
+    Since 2026-11-27 the tissue step's launches are replayed as two CUDA graphs
+    (`GpuTissueSolver.cudaGraphs`): its frame without contact went from 22.6 to 12.6 ms at
+    3 mm and from 28.9 to 20.6 ms at 2 mm ([14.10](#1410-cheap-speed-wins-compliance-cuda-graphs-one-python-controller));
   - solves with one right-hand side (the tissue's solve and refinement, the contact's
     correction) are chains of small cuBLAS calls: 4.9 ms per contact step at 3 mm, 30 ms at
     0.75 mm, many times what reading the band would take;
-  - the Gauss-Seidel runs in one GPU block: 4.7 to 12.5 ms per contact step;
-  - the compliance's forward solve covers every band block, although its columns are zero
-    above the first touched vertex: 1.1 ms at 3 mm, 43 ms at 0.75 mm;
+  - the Gauss-Seidel ran in one GPU block from zero: 4.7 to 12.5 ms per contact step
+    (measured before 2026-11-12; with the warm start on the whole GPU, 1.2 to 10 ms at 300
+    to 2,000 rows, [14.9](#149-contact-solver-ab-warm-start-tiled-kernel-one-sided-contacts));
+  - the compliance's forward solve covered every band block, although its columns are zero
+    above the first touched vertex: 1.1 ms at 3 mm, 43 ms at 0.75 mm. Since 2026-11-27 it
+    starts at that vertex's block, about a third of the blocks in, and its block takes 37 to
+    42% less time ([14.10](#1410-cheap-speed-wins-compliance-cuda-graphs-one-python-controller));
   - SOFA hands each event to each Python controller, about 0.14 ms a time even for an empty
-    one: 10 empty controllers made the step 7.9 ms slower, so the scene's 3 controllers cost
-    about 2.4 ms per step.
+    one: 10 empty controllers made the step 7.9 ms slower, so the poke's 3 controllers cost
+    about 2.4 ms per step. Since 2026-11-27 they run as one (`poke_common.ControllerGroup`).
 - **runSofa 25.12 leaves the camera it makes at the origin.** For a scene without a camera,
   `BaseViewer::load()` creates an `InteractiveCamera` and calls only its `bwdInit()`.
   `BaseCamera::setDefaultView()` moves a camera only if its `init()` ran and found no position,
@@ -2788,8 +2849,13 @@ Next, in order:
    112 ms per step on the GPU; [14.6](#146-time-per-step-as-the-scene-grows)). Quadratic
    tetrahedra or a mixed formulation would converge on coarser meshes.
 6. **Speed**:
-   - fewer bytes of W per Gauss-Seidel sweep (the solve reads all of W every sweep; half
+   - the factorisation, now the largest cost from about 2,000 nodes up: reuse it for a few
+     steps (an approximation, to be checked against the validation tests), or a sparse
+     factorisation (point 3);
+   - fewer bytes of W per Gauss-Seidel sweep (each sweep still reads all of W; half
      precision, or only the rows that changed);
+   - CUDA graphs for the contact stage too (its read-backs of counts would have to move to
+     the GPU first);
    - fewer registers in the way-6 kernel, and splitting very busy big cells across blocks.
 
 ## 18. Rules that still apply

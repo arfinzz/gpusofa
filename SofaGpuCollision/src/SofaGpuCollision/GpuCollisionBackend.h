@@ -1136,6 +1136,9 @@ struct TissueStepConfig
     double rayleighMass { 0.0 };
     double rayleighStiffness { 0.0 };
     int refinementSteps { 1 };     // iterative refinement of the single-precision solve, in double
+    // Band Cholesky without stage timers: replay the step's launches as two CUDA graphs
+    // (material to factorisation, solve to update) instead of issuing them one by one.
+    bool useGraphs { true };
 };
 
 struct TissueTimings

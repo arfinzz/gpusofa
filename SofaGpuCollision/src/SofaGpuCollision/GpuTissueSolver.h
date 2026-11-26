@@ -110,6 +110,7 @@ public:
     sofa::core::objectmodel::Data<SReal> d_rayleighStiffness;
     sofa::core::objectmodel::Data<SReal> d_rayleighMass;
     sofa::core::objectmodel::Data<int> d_refinementSteps;
+    sofa::core::objectmodel::Data<bool> d_cudaGraphs;
     sofa::core::objectmodel::Data<std::string> d_factorization;
     sofa::core::objectmodel::Data<int> d_bandPanel;
     sofa::core::objectmodel::Data<sofa::type::vector<sofa::type::Vec3d>> d_restPositions;

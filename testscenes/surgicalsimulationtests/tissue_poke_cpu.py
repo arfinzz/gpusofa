@@ -137,16 +137,17 @@ def build_scene(root, name, label, notes):
                            triangles=probe_mesh.triangles, color=[0.75, 0.75, 0.8, 1.0])
     probe_visual.addObject("RigidMapping")
 
-    # ---- drive + measure ------------------------------------------------------
-    root.addObject(pc.ProbeDriver(name="driver", root=root, target=target.dofs))
-    root.addObject(pc.PokeLogger(
+    # ---- drive + measure: one Python controller (pc.ControllerGroup) ------------
+    driver = pc.ProbeDriver(name="driver", root=root, target=target.dofs)
+    logger = pc.PokeLogger(
         name="logger", root=root, probe=probe.dofs, target=target.dofs, tissue=tissue.dofs,
         top_center_index=mesh.top_center_index, tetrahedra=mesh.tetrahedra,
         rest_positions=mesh.positions, label=label,
-        log_dir=pc.default_log_dir(current_dir), notes=notes))
-    root.addObject(pc.ConstraintSolverStatsLogger(
+        log_dir=pc.default_log_dir(current_dir), notes=notes)
+    stats = pc.ConstraintSolverStatsLogger(
         name="constraintStats", root=root, solver=constraint_solver,
-        path=os.path.join(pc.default_log_dir(current_dir), label + "_constraints.csv")))
+        path=os.path.join(pc.default_log_dir(current_dir), label + "_constraints.csv"))
+    root.addObject(pc.ControllerGroup(name="controllers", controllers=[stats, driver, logger]))
     print(f"{name}: {len(mesh.positions)} nodes, {len(mesh.tetrahedra)} tetrahedra, "
           f"{len(mesh.surface_triangles)} surface triangles, probe {len(probe_mesh.triangles)} triangles, "
           f"{pc.total_steps()} steps of {pc.DT} s", flush=True)

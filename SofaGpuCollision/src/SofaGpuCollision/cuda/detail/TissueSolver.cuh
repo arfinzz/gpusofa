@@ -901,6 +901,19 @@ __global__ void tissueSelectorKernel(const int* __restrict__ touchedVertices, co
     }
 }
 
+// The first row (solver order) that any touched vertex's DOFs occupy: E is zero above
+// it in every column, and so is Y = L^-1 E (forward substitution leaves leading zeros).
+__global__ void tissueFirstTouchedRowKernel(const int* __restrict__ touchedVertices, const int touched,
+                                            const int* __restrict__ perm, int* __restrict__ firstRow)
+{
+    const int stride = gridDim.x * blockDim.x;
+    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < touched; k += stride)
+    {
+        const int v = touchedVertices[k];
+        atomicMin(firstRow, 3 * (perm != nullptr ? perm[v] : v));
+    }
+}
+
 // G = E^T X for that selector E: G's row r is X's row at touched DOF r (solver order).
 __global__ void tissueGatherSelectedRowsKernel(const int* __restrict__ touchedVertices, const int touched, const int n,
                                                const int* __restrict__ perm, const float* __restrict__ X, float* __restrict__ G)
@@ -1062,6 +1075,7 @@ struct TissueWorkspace
     float* bandBlocks { nullptr };
     int* panelInfo { nullptr };     std::size_t panelInfoCapacity { 0 };
     float* scratch { nullptr };     std::size_t scratchCapacity { 0 };   // permuted right-hand sides, selectors
+    int* firstRow { nullptr };      std::size_t firstRowCapacity { 0 };  // compliance: first touched DOF (solver order)
     int vertexCount { 0 };
     int tetCount { 0 };
     int edgeCount { 0 };
@@ -1115,8 +1129,19 @@ struct TissueWorkspace
     int luSteps { 0 };              // steps that needed the LU fallback so far
     bool stepped { false };
 
+    // CUDA graphs of the step (band Cholesky, no stage timers): the assembly graph records
+    // the material, the assembly and the factorisation's launches, the solve graph the
+    // solve, the refinement and the update. Each is recorded again when something it reads
+    // changes (the state's buffers, the time step, the element arrays after a cut, ...).
+    CudaGraphReplayer assemblyGraph;
+    CudaGraphReplayer solveGraph;
+    std::uint64_t elementsVersion { 0 };   // bumped when cutting rebuilds the element arrays
+    int directSteps { 0 };                 // steps run without graphs (the first one allocates)
+
     ~TissueWorkspace()
     {
+        assemblyGraph.release();
+        solveGraph.release();
         if (solver) cusolverDnDestroy(solver);
         if (blas) cublasDestroy(blas);
         void* buffers[] = {
@@ -1124,7 +1149,7 @@ struct TissueWorkspace
             edgeTetStart, edgeTetEntries, vertexEdgeStart, vertexEdgeEntries, vertexMass, edgeMass, gravityMass,
             fixedDevice, externalForce, slsViscous, maxwellViscous, tetForce, tetEdgeBlocks, tetJ, force, edgeDfDx, kv, rhs,
             rhsFloat, diagBlocks, edgeBlocks, dv, residual, correction, dense, factorWork, pivots, info, monitor,
-            perm, panelInfo, scratch, bandBlocks };
+            perm, panelInfo, scratch, bandBlocks, firstRow };
         for (void* b : buffers)
         {
             if (b) cudaFree(b);
@@ -1314,14 +1339,14 @@ void tissueFillDense(TissueWorkspace* ws)
 
 // A into the band's block storage (solver order): the diagonal blocks D_k and the
 // blocks S_k below them, from the double blocks.
-void tissueFillBand(TissueWorkspace* ws)
+void tissueFillBand(TissueWorkspace* ws, cudaStream_t s = 0)
 {
     const std::size_t w2 = static_cast<std::size_t>(ws->blockWidth) * ws->blockWidth;
-    cudaMemsetAsync(ws->bandBlocks, 0, sizeof(float) * 2 * ws->blockCount * w2);
-    tissueBandDiagonalKernel<<<tissueBlocks(ws->vertexCount), 256>>>(ws->vertexCount, ws->blockWidth, ws->perm, ws->diagBlocks,
-                                                                      ws->bandBlocks);
-    tissueBandEdgeKernel<<<tissueBlocks(ws->edgeCount), 256>>>(ws->edgeCount, ws->blockWidth, ws->perm, ws->edges,
-                                                                ws->edgeBlocks, ws->bandBlocks);
+    cudaMemsetAsync(ws->bandBlocks, 0, sizeof(float) * 2 * ws->blockCount * w2, s);
+    tissueBandDiagonalKernel<<<tissueBlocks(ws->vertexCount), 256, 0, s>>>(ws->vertexCount, ws->blockWidth, ws->perm,
+                                                                            ws->diagBlocks, ws->bandBlocks);
+    tissueBandEdgeKernel<<<tissueBlocks(ws->edgeCount), 256, 0, s>>>(ws->edgeCount, ws->blockWidth, ws->perm, ws->edges,
+                                                                      ws->edgeBlocks, ws->bandBlocks);
 }
 
 // Rows (and columns) of band block k.
@@ -1332,10 +1357,10 @@ inline int tissueBandBlockSize(const TissueWorkspace* ws, const int k)
 
 // Block Cholesky of the block-tridiagonal A in place: for each block k,
 // D_k = L_k L_k^T, S_k <- S_k L_k^-T, D_{k+1} <- D_{k+1} - S_k S_k^T. Every call
-// works on whole w x w blocks. Returns false with notPositive set if a pivot fails.
-bool tissueBandCholesky(TissueWorkspace* ws, bool& notPositive, std::string& diagnostic)
+// works on whole w x w blocks. Only the launches (on s; the handles' stream must be
+// s): tissueBandCholeskyCheck reads whether every pivot held.
+bool tissueBandCholeskyLaunch(TissueWorkspace* ws, cudaStream_t s, std::string& diagnostic)
 {
-    notPositive = false;
     const int w = ws->blockWidth;
     const int blocks = ws->blockCount;
     const std::size_t w2 = static_cast<std::size_t>(w) * w;
@@ -1347,7 +1372,7 @@ bool tissueBandCholesky(TissueWorkspace* ws, bool& notPositive, std::string& dia
     }
     cudaError_t err = ensureDeviceBuffer(ws->factorWork, ws->factorWorkCapacity, static_cast<std::size_t>(std::max(workSize, 1)));
     if (err == cudaSuccess) err = ensureDeviceBuffer(ws->panelInfo, ws->panelInfoCapacity, static_cast<std::size_t>(blocks));
-    if (err == cudaSuccess) err = cudaMemsetAsync(ws->panelInfo, 0, sizeof(int) * blocks);
+    if (err == cudaSuccess) err = cudaMemsetAsync(ws->panelInfo, 0, sizeof(int) * blocks, s);
     if (err != cudaSuccess)
     {
         diagnostic = std::string("Band factorisation buffers: ") + cudaGetErrorString(err);
@@ -1381,8 +1406,17 @@ bool tissueBandCholesky(TissueWorkspace* ws, bool& notPositive, std::string& dia
             }
         }
     }
+    diagnostic.clear();
+    return true;
+}
+
+// After tissueBandCholeskyLaunch: notPositive if a pivot failed (A not positive definite).
+bool tissueBandCholeskyCheck(TissueWorkspace* ws, bool& notPositive, std::string& diagnostic)
+{
+    notPositive = false;
+    const int blocks = ws->blockCount;
     std::vector<int> info(blocks);
-    err = cudaMemcpy(info.data(), ws->panelInfo, sizeof(int) * blocks, cudaMemcpyDeviceToHost);
+    const cudaError_t err = cudaMemcpy(info.data(), ws->panelInfo, sizeof(int) * blocks, cudaMemcpyDeviceToHost);
     if (err != cudaSuccess)
     {
         diagnostic = std::string("Band factorisation: ") + cudaGetErrorString(err);
@@ -1396,7 +1430,10 @@ bool tissueBandCholesky(TissueWorkspace* ws, bool& notPositive, std::string& dia
 // b <- L^-1 b (forward) and, unless forwardOnly, then L^-T b: nrhs columns of n
 // values (solver order, column stride n), with the block factor: one triangular
 // solve per block, and one product with the block below it.
-bool tissueBandSolve(TissueWorkspace* ws, float* b, const int nrhs, const bool forwardOnly, std::string& diagnostic)
+// firstBlock (forward only): b is zero in every block before it, so are those blocks of
+// the solution, and the substitution starts there.
+bool tissueBandSolve(TissueWorkspace* ws, float* b, const int nrhs, const bool forwardOnly, std::string& diagnostic,
+                     const int firstBlock = 0)
 {
     const int n = ws->n;
     const int w = ws->blockWidth;
@@ -1405,11 +1442,11 @@ bool tissueBandSolve(TissueWorkspace* ws, float* b, const int nrhs, const bool f
     const float one = 1.0f;
     const float minusOne = -1.0f;
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-    for (int k = 0; k < blocks && status == CUBLAS_STATUS_SUCCESS; ++k)
+    for (int k = forwardOnly ? firstBlock : 0; k < blocks && status == CUBLAS_STATUS_SUCCESS; ++k)
     {
         const int wk = tissueBandBlockSize(ws, k);
         float* bk = b + static_cast<std::size_t>(k) * w;
-        if (k > 0)   // b_k -= S_{k-1} y_{k-1}
+        if (k > (forwardOnly ? firstBlock : 0))   // b_k -= S_{k-1} y_{k-1}
             status = cublasSgemm(ws->blas, CUBLAS_OP_N, CUBLAS_OP_N, wk, nrhs, w, &minusOne,
                                  ws->bandBlocks + (2 * (k - 1) + 1) * w2, w, bk - w, n, &one, bk, n);
         if (status == CUBLAS_STATUS_SUCCESS)
@@ -1462,7 +1499,7 @@ bool tissueSolveSolverOrder(TissueWorkspace* ws, float* b, const int nrhs, std::
 }
 
 // A^-1 b in place, b in the natural vertex order.
-bool tissueSolveNaturalOrder(TissueWorkspace* ws, float* b, const int nrhs, std::string& diagnostic)
+bool tissueSolveNaturalOrder(TissueWorkspace* ws, float* b, const int nrhs, std::string& diagnostic, cudaStream_t s = 0)
 {
     if (ws->perm == nullptr) return tissueSolveSolverOrder(ws, b, nrhs, diagnostic);
     const std::size_t count = static_cast<std::size_t>(ws->n) * nrhs;
@@ -1473,9 +1510,9 @@ bool tissueSolveNaturalOrder(TissueWorkspace* ws, float* b, const int nrhs, std:
         return false;
     }
     const int blocks = static_cast<int>(std::min<std::size_t>((count + 255) / 256, 4096));
-    tissuePermuteKernel<<<blocks, 256>>>(ws->vertexCount, ws->n, nrhs, ws->perm, true, b, ws->scratch);
+    tissuePermuteKernel<<<blocks, 256, 0, s>>>(ws->vertexCount, ws->n, nrhs, ws->perm, true, b, ws->scratch);
     if (!tissueSolveSolverOrder(ws, ws->scratch, nrhs, diagnostic)) return false;
-    tissuePermuteKernel<<<blocks, 256>>>(ws->vertexCount, ws->n, nrhs, ws->perm, false, ws->scratch, b);
+    tissuePermuteKernel<<<blocks, 256, 0, s>>>(ws->vertexCount, ws->n, nrhs, ws->perm, false, ws->scratch, b);
     err = cudaGetLastError();
     if (err != cudaSuccess)
     {
@@ -1660,38 +1697,112 @@ bool tissueFreeMotion(
     const double mFact = 1.0 + tr * h * config.rayleighMass;
     const double kFact = -tr * h * (tr * h + config.rayleighStiffness);
 
-    // 1. material: stresses, forces, edge stiffness.
-    {
-        ConstraintEventTimer timer(timings != nullptr);
-        tissueMaterialKernel<<<tissueBlocks(ws->tetCount), 128>>>(
+    // The step's launches, on stream s (the cuBLAS / cuSOLVER handles must be on s too).
+    auto launchMaterial = [&](cudaStream_t s) {
+        tissueMaterialKernel<<<tissueBlocks(ws->tetCount), 128, 0, s>>>(
             ws->tetCount, ws->tets, ws->shapeVectors, ws->restVolume, ws->volScale, ws->edgeSides, xf, ws->material, h,
             ws->slsViscous, ws->maxwellViscous, ws->tetForce, ws->tetEdgeBlocks, ws->tetJ);
-        tissueGatherForcesKernel<<<tissueBlocks(nv), 256>>>(
+        tissueGatherForcesKernel<<<tissueBlocks(nv), 256, 0, s>>>(
             nv, ws->vertexTetStart, ws->vertexTetEntries, ws->tetForce, ws->gravityMass,
             ws->gravity[0], ws->gravity[1], ws->gravity[2], ws->externalForce, ws->force);
-        tissueGatherEdgesKernel<<<tissueBlocks(ws->edgeCount), 256>>>(
+        tissueGatherEdgesKernel<<<tissueBlocks(ws->edgeCount), 256, 0, s>>>(
             ws->edgeCount, ws->edgeTetStart, ws->edgeTetEntries, ws->tetEdgeBlocks, ws->edgeDfDx);
-        if (timings != nullptr) timings->materialMs = timer.finish();
-    }
-
-    // 2. RHS and the system matrix (blocks in double, dense copy in single precision).
-    {
-        ConstraintEventTimer timer(timings != nullptr);
-        tissueVertexKernel<<<tissueBlocks(nv), 256>>>(
+    };
+    auto launchAssembly = [&](cudaStream_t s) {
+        tissueVertexKernel<<<tissueBlocks(nv), 256, 0, s>>>(
             nv, ws->vertexEdgeStart, ws->vertexEdgeEntries, ws->edges, ws->edgeDfDx, ws->vertexMass, ws->edgeMass,
             ws->fixedDevice, ws->force, vf, h, config.rayleighMass, config.rayleighStiffness, mFact, kFact,
             ws->kv, ws->rhs, ws->rhsFloat, ws->diagBlocks);
-        tissueEdgeBlockKernel<<<tissueBlocks(ws->edgeCount), 256>>>(
+        tissueEdgeBlockKernel<<<tissueBlocks(ws->edgeCount), 256, 0, s>>>(
             ws->edgeCount, ws->edges, ws->edgeDfDx, ws->edgeMass, ws->fixedDevice, mFact, kFact, ws->edgeBlocks);
-        if (ws->band) tissueFillBand(ws);
+        if (ws->band) tissueFillBand(ws, s);
         else tissueFillDense(ws);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
+    };
+    auto launchSolve = [&](cudaStream_t s) -> bool {
+        if (!tissueSolveNaturalOrder(ws, ws->rhsFloat, 1, diagnostic, s)) return false;
+        tissueCopyToDoubleKernel<<<tissueBlocks(n), 256, 0, s>>>(n, ws->rhsFloat, ws->dv);
+        for (int step = 0; step < config.refinementSteps; ++step)
         {
-            diagnostic = std::string("Tissue assembly: ") + cudaGetErrorString(err);
+            tissueResidualKernel<<<tissueBlocks(nv), 256, 0, s>>>(
+                nv, ws->vertexEdgeStart, ws->vertexEdgeEntries, ws->edges, ws->diagBlocks, ws->edgeBlocks,
+                ws->rhs, ws->dv, ws->residual, ws->correction);
+            if (!tissueSolveNaturalOrder(ws, ws->correction, 1, diagnostic, s)) return false;
+            tissueAccumulateKernel<<<tissueBlocks(n), 256, 0, s>>>(n, ws->correction, ws->dv);
+        }
+        tissueUpdateKernel<<<tissueBlocks(n), 256, 0, s>>>(n, xf, vf, ws->dv, h, static_cast<float*>(xFree),
+                                                           static_cast<float*>(vFree));
+        return true;
+    };
+    auto bindHandles = [&](cudaStream_t s) {
+        cublasSetStream(ws->blas, s);
+        cusolverDnSetStream(ws->solver, s);
+    };
+
+    // CUDA graphs: band Cholesky, no stage timers, after one direct step (which allocates
+    // every buffer the launches use). What the recorded launches read is in the signature:
+    // a change records them again.
+    const bool graphs = config.useGraphs && ws->band && timings == nullptr && ws->directSteps > 0;
+    std::array<std::uint64_t, 6> signature {};
+    if (graphs)
+    {
+        auto bits = [](const double d) { std::uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
+        auto mix = [](std::uint64_t hsh, const std::uint64_t v) {   // splitmix64 step
+            hsh ^= v + 0x9E3779B97F4A7C15ull + (hsh << 6) + (hsh >> 2);
+            hsh ^= hsh >> 30; hsh *= 0xBF58476D1CE4E5B9ull; hsh ^= hsh >> 27; hsh *= 0x94D049BB133111EBull; hsh ^= hsh >> 31;
+            return hsh;
+        };
+        std::uint64_t rest = 0;
+        for (const std::uint64_t v : { bits(config.rayleighMass), bits(config.rayleighStiffness),
+                                       static_cast<std::uint64_t>(config.refinementSteps), ws->elementsVersion,
+                                       reinterpret_cast<std::uint64_t>(ws->scratch), static_cast<std::uint64_t>(ws->scratchCapacity),
+                                       reinterpret_cast<std::uint64_t>(ws->factorWork), static_cast<std::uint64_t>(ws->factorWorkCapacity),
+                                       reinterpret_cast<std::uint64_t>(ws->panelInfo), reinterpret_cast<std::uint64_t>(ws->bandBlocks),
+                                       reinterpret_cast<std::uint64_t>(ws->externalForce), bits(ws->gravity[0]), bits(ws->gravity[1]),
+                                       bits(ws->gravity[2]), static_cast<std::uint64_t>(ws->tetCount) })
+            rest = mix(rest, v);
+        signature = { reinterpret_cast<std::uint64_t>(xf), reinterpret_cast<std::uint64_t>(vf),
+                      reinterpret_cast<std::uint64_t>(xFree), reinterpret_cast<std::uint64_t>(vFree), bits(h), rest };
+    }
+
+    if (graphs)
+    {
+        // 1-3. material, assembly and the factorisation's launches, as one graph.
+        bool launched = true;
+        ws->assemblyGraph.invalidateIfChanged(signature, false);
+        ws->assemblyGraph.replay(signature, [&](cudaStream_t s) {
+            bindHandles(s);
+            launchMaterial(s);
+            launchAssembly(s);
+            launched = tissueBandCholeskyLaunch(ws, s, diagnostic) && launched;
+            bindHandles(0);
+        });
+        const cudaError_t err = cudaGetLastError();
+        if (!launched || err != cudaSuccess)
+        {
+            if (diagnostic.empty()) diagnostic = std::string("Tissue step (graph): ") + cudaGetErrorString(err);
             return false;
         }
-        if (timings != nullptr) timings->assembleMs = timer.finish();
+    }
+    else
+    {
+        // 1. material: stresses, forces, edge stiffness.
+        {
+            ConstraintEventTimer timer(timings != nullptr);
+            launchMaterial(0);
+            if (timings != nullptr) timings->materialMs = timer.finish();
+        }
+        // 2. RHS and the system matrix (blocks in double, dense copy in single precision).
+        {
+            ConstraintEventTimer timer(timings != nullptr);
+            launchAssembly(0);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+            {
+                diagnostic = std::string("Tissue assembly: ") + cudaGetErrorString(err);
+                return false;
+            }
+            if (timings != nullptr) timings->assembleMs = timer.finish();
+        }
     }
 
     // 3. Cholesky factorisation (band or dense).
@@ -1702,7 +1813,8 @@ bool tissueFreeMotion(
         int info = 0;
         if (ws->band)
         {
-            if (!tissueBandCholesky(ws, notPositive, diagnostic)) return false;
+            if (!graphs && !tissueBandCholeskyLaunch(ws, 0, diagnostic)) return false;
+            if (!tissueBandCholeskyCheck(ws, notPositive, diagnostic)) return false;
         }
         else
         {
@@ -1782,20 +1894,25 @@ bool tissueFreeMotion(
         if (timings != nullptr) timings->factorizeMs = timer.finish();
     }
 
-    // 4. Solve, refine in double, update.
+    // 4. Solve, refine in double, update: as a graph with the band Cholesky, directly
+    // otherwise (and on a step that fell back to LU).
     {
         ConstraintEventTimer timer(timings != nullptr);
-        if (!tissueSolveNaturalOrder(ws, ws->rhsFloat, 1, diagnostic)) return false;
-        tissueCopyToDoubleKernel<<<tissueBlocks(n), 256>>>(n, ws->rhsFloat, ws->dv);
-        for (int step = 0; step < config.refinementSteps; ++step)
+        if (graphs && !ws->luFactor)
         {
-            tissueResidualKernel<<<tissueBlocks(nv), 256>>>(
-                nv, ws->vertexEdgeStart, ws->vertexEdgeEntries, ws->edges, ws->diagBlocks, ws->edgeBlocks,
-                ws->rhs, ws->dv, ws->residual, ws->correction);
-            if (!tissueSolveNaturalOrder(ws, ws->correction, 1, diagnostic)) return false;
-            tissueAccumulateKernel<<<tissueBlocks(n), 256>>>(n, ws->correction, ws->dv);
+            bool launched = true;
+            ws->solveGraph.invalidateIfChanged(signature, false);
+            ws->solveGraph.replay(signature, [&](cudaStream_t s) {
+                bindHandles(s);
+                launched = launchSolve(s) && launched;
+                bindHandles(0);
+            });
+            if (!launched) return false;
         }
-        tissueUpdateKernel<<<tissueBlocks(n), 256>>>(n, xf, vf, ws->dv, h, static_cast<float*>(xFree), static_cast<float*>(vFree));
+        else if (!launchSolve(0))
+        {
+            return false;
+        }
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {
@@ -1804,6 +1921,7 @@ bool tissueFreeMotion(
         }
         if (timings != nullptr) timings->solveMs = timer.finish();
     }
+    if (!graphs) ++ws->directSteps;
     ws->stepped = true;
     diagnostic.clear();
     return true;
@@ -1846,6 +1964,7 @@ bool updateTissueElements(TissueWorkspace* ws, const TissueElementUpdate& update
     // factorisation's storage stay as they are: an edge no tetrahedron uses any more
     // just adds nothing.
     if (ws == nullptr) { diagnostic = "No tissue workspace."; return false; }
+    ++ws->elementsVersion;   // the step's graphs read the element arrays: record them again
     const int nv = ws->vertexCount;
     const int ne = ws->edgeCount;
     const int nt = static_cast<int>(update.tetrahedra.size() / 4);
@@ -1959,7 +2078,29 @@ bool tissueComplianceBlock(TissueWorkspace* ws, const int* touchedVertices, cons
         diagnostic = std::string("Tissue compliance buffer: ") + cudaGetErrorString(err);
         return false;
     }
-    cudaMemsetAsync(ws->scratch, 0, sizeof(float) * count);
+    // Band Cholesky: E and Y = L^-1 E are zero above the first touched DOF's band block
+    // in every column, so the selector, the forward solve and G = Y^T Y start there.
+    int firstBlock = 0;
+    if (ws->band && !ws->luFactor)
+    {
+        err = ensureDeviceBuffer(ws->firstRow, ws->firstRowCapacity, 1);
+        if (err == cudaSuccess) err = cudaMemcpy(ws->firstRow, &n, sizeof(int), cudaMemcpyHostToDevice);
+        if (err == cudaSuccess)
+        {
+            tissueFirstTouchedRowKernel<<<std::max(1, std::min((touched + 255) / 256, 1024)), 256>>>(
+                touchedVertices, touched, ws->perm, ws->firstRow);
+            int firstRow = 0;
+            err = cudaMemcpy(&firstRow, ws->firstRow, sizeof(int), cudaMemcpyDeviceToHost);
+            firstBlock = std::max(0, std::min(firstRow / ws->blockWidth, ws->blockCount - 1));
+        }
+        if (err != cudaSuccess)
+        {
+            diagnostic = std::string("Tissue compliance (first touched row): ") + cudaGetErrorString(err);
+            return false;
+        }
+    }
+    const int r0 = firstBlock * ws->blockWidth;   // rows above are zero and stay zero
+    cudaMemset2DAsync(ws->scratch + r0, sizeof(float) * n, 0, sizeof(float) * (n - r0), m);
     tissueSelectorKernel<<<std::max(1, std::min((touched + 255) / 256, 1024)), 256>>>(touchedVertices, touched, n, ws->perm, ws->scratch);
     if (ws->luFactor)
     {
@@ -1975,7 +2116,7 @@ bool tissueComplianceBlock(TissueWorkspace* ws, const int* touchedVertices, cons
         const float zero = 0.0f;
         if (ws->band)
         {
-            if (!tissueBandSolve(ws, ws->scratch, m, true, diagnostic)) return false;
+            if (!tissueBandSolve(ws, ws->scratch, m, true, diagnostic, firstBlock)) return false;
         }
         else if (cublasStrsm(ws->blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
                              n, m, &one, ws->dense, n, ws->scratch, n) != CUBLAS_STATUS_SUCCESS)
@@ -1983,8 +2124,8 @@ bool tissueComplianceBlock(TissueWorkspace* ws, const int* touchedVertices, cons
             diagnostic = "Tissue compliance: cuBLAS trsm failed.";
             return false;
         }
-        if (cublasSgemm(ws->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, m, n, &one, ws->scratch, n, ws->scratch, n, &zero, G, m) !=
-            CUBLAS_STATUS_SUCCESS)
+        if (cublasSgemm(ws->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, m, n - r0, &one, ws->scratch + r0, n, ws->scratch + r0, n,
+                        &zero, G, m) != CUBLAS_STATUS_SUCCESS)
         {
             diagnostic = "Tissue compliance: cuBLAS gemm failed.";
             return false;
